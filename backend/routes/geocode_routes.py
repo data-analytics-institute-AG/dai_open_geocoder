@@ -12,31 +12,46 @@ def geocode():
     """
     Forward geocoding:
     - POST: JSON body with address fields.
-    - GET:  Query parameters, default:(?strasse=&hausnummer=&plz=&ort=).
+    - GET: Query parameters.
     """
-    # Collect parameters from GET or POST
+
     if request.method == "GET":
-        raw_params = request.args
-    else:  # POST
-        # supports form data or JSON payloads
+        # request.args is an ImmutableMultiDict
+        raw_params = request.args.to_dict(flat=True)
+    else:
         if request.is_json:
             raw_params = request.get_json() or {}
         else:
-            raw_params = request.form
+            raw_params = request.form.to_dict(flat=True)
 
-    # optional: allow client to control how many to return (default 10)
-    rows = request.args.get("rows") if request.method == "GET" else (raw_params.get("rows") if isinstance(raw_params, dict) else None)
+    # Preserve the originally submitted values if desired
+    original_params = raw_params.copy()
+
+    # Lowercase every string value
+    normalized_params = _lowercase_input(raw_params)
+
+    rows_value = normalized_params.get("rows")
+
     try:
-        rows = min(int(rows),10) if rows is not None else 10
-    except Exception:
+        rows = min(max(int(rows_value), 1), 10) if rows_value is not None else 10
+    except (TypeError, ValueError):
         rows = 10
 
     try:
-        address_result = query_address(raw_params, rows=rows)
-        final_response = {"input": raw_params}
+        address_result = query_address(normalized_params, rows=rows)
+
+        final_response = {
+            "input": original_params,
+            "normalized_input": normalized_params,
+        }
         final_response.update(address_result)
+
     except ValueError as e:
-        return jsonify({"input":raw_params,"error": str(e)}), 400
+        return jsonify({
+            "input": original_params,
+            "normalized_input": normalized_params,
+            "error": str(e),
+        }), 400
 
     return jsonify(final_response), 200
 
@@ -81,3 +96,21 @@ def reverse_geocode():
         return jsonify({"error": "No match found"}), 404
 
     return jsonify(result), 200
+
+
+# Helperfunctions
+def _lowercase_input(value):
+    """Recursively lowercase all string values."""
+    if isinstance(value, str):
+        return value.strip().lower()
+
+    if isinstance(value, dict):
+        return {
+            key: _lowercase_input(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, list):
+        return [_lowercase_input(item) for item in value]
+
+    return value
