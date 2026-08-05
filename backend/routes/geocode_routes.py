@@ -28,7 +28,7 @@ def geocode():
     original_params = raw_params.copy()
 
     # Lowercase every string value
-    normalized_params = _lowercase_input(raw_params)
+    normalized_params = _normalize_input(raw_params)
 
     rows_value = normalized_params.get("rows")
 
@@ -99,18 +99,22 @@ def reverse_geocode():
 
 
 # Helperfunctions
-def _lowercase_input(value):
+def _normalize_input(value):
     """Recursively lowercase all string values."""
+    chars = ['(',')']
+    translation_table = str.maketrans({char: " " for char in chars})
+
     if isinstance(value, str):
+        value = value.translate(translation_table).strip()
         return value.strip().lower()
 
     if isinstance(value, dict):
         return {
-            key: _lowercase_input(item)
+            key: _normalize_input(item)
             for key, item in value.items()
         }
 
     if isinstance(value, list):
-        return [_lowercase_input(item) for item in value]
+        return [_normalize_input(item) for item in value]
 
     return value
