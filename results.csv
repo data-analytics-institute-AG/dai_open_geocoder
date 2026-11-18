@@ -1,0 +1,17 @@
+﻿lfd_nr;plz;ort;stn;hnr;daid;actual_daid;status;error
+1;15713;Königs Wusterhausen;"KGV ""Niederlehmer Werder""";11;DAIDBB0000190087;;FAIL;
+2;26603;Aurich;Oldersumer Straße -Au-;13A;DAIDNI0000518116;;FAIL;
+3;21244;Buchholz in der Nordheide;P.H.-Albers-Straße;2;DAIDNI0002537636;;FAIL;
+4;53113;Bonn;Kurt-Schuhmacher-Straße;2;DAIDNW0000000911;;FAIL;
+5;53842;Troisdorf;Hauptstraße;310;DAIDNW0003739871;;FAIL;
+6;51647;Gummersbach;Straße;4;DAIDNW0003580587;;FAIL;
+7;51371;Leverkusen;Kyllstraße;25;DAIDNW0002988788;;FAIL;
+8;65933;Frankfurt;Stroofstraße;27;DAIDHE0001579758;;FAIL;
+9;34119;Kassel;Kölnische Straße;108-112;DAIDHE0000004209;;FAIL;
+10;48599;Gronau(Westf.);GildehauserStr.;185d;DAIDNW0004138931;;FAIL;
+11;53842;Trosdorf;Dorotenstr;8;DAIDNW0003859621;;FAIL;
+12;;Brühl;Bonnstr;158;DAIDNW0000141280;;FAIL;
+13;;Brühl;Bonnerstr;156;DAIDNW0003330400;;FAIL;
+14;53842;;Freiheitstr;52;DAIDNW0003741089;;FAIL;
+15;01257;Dresden;Frd.-A-Sorge-Straße;10;DAIDSN0000426122;;FAIL;
+16;68159;Mannheim;H 1;7;DAIDBW0002947771;;FAIL;

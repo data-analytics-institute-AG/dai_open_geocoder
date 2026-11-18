@@ -16,20 +16,20 @@ services:
       - /opt/solr/server/solr/configsets/addresses
 
   # --- Apache Solr (Address Index) ---
-  solr:
-    image: solr:9
-    container_name: geocoder_solr
-    restart: unless-stopped
-    environment:
-      SOLR_JAVA_MEM: "-Xms2g -Xmx4g"
-    volumes:
-      - ./solr:/var/solr
-    # for Production dont expose port
-    ports:
-      - "8983:8983"
-    command: ["solr-precreate", "addresses"]
-    networks:
-      - docker_shared_net
+#  solr:
+#    image: solr:9
+#    container_name: geocoder_solr
+#    restart: unless-stopped
+#    environment:
+#      SOLR_JAVA_MEM: "-Xms2g -Xmx4g"
+#    volumes:
+#      - ./solr:/var/solr
+#    # for Production dont expose port
+#    ports:
+#      - "8983:8983"
+#    command: ["solr-precreate", "addresses"]
+#    networks:
+#      - docker_shared_net
 
   # --- Flask Application ---
   web:

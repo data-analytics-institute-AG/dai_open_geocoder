@@ -1,3 +1,4 @@
+import time
 from flask import Blueprint, request, jsonify
 from services.solr_service import query_address, query_reverse
 from flask import request
@@ -38,7 +39,12 @@ def geocode():
         rows = 10
 
     try:
+        start = time.perf_counter()
+
         address_result = query_address(normalized_params, rows=rows)
+
+        elapsed = time.perf_counter() - start
+        print("query_address completed in %.3f seconds",elapsed)
 
         final_response = {
             "input": original_params,

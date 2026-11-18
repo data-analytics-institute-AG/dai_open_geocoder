@@ -5,43 +5,62 @@ import re
 import Levenshtein
 import math
 from urllib.parse import urljoin
+import logging
+from time import perf_counter_ns
 
+logger = logging.getLogger(__name__)
 CONFIG = {}
 LOADED_CONFIG = False
 _SELECT = None
 _TIMEOUT = 6
 _session = requests.Session()
 
-def load_geocoder_config(config_path=os.environ.get('OGC_CONFIG_FILE', "conf.json")):
+def load_geocoder_config(config_path=None):
+    """Load the Solr configuration atomically or raise a useful exception.
+
+    A failed load must not replace a previously valid configuration or mark
+    the module as initialized. Resolve the environment variable on each call.
     """
-    Loads geocoder configuration from a JSON file.
-    """
-    global CONFIG
-    global _SELECT
+    global CONFIG, _SELECT, LOADED_CONFIG
 
-    if not os.path.exists(config_path):
-        raise FileNotFoundError(f"Config file not found: {config_path}")
+    if config_path is None:
+        config_path = os.environ.get("OGC_CONFIG_FILE", "conf.json")
 
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            config = json.load(f)
+    with open(config_path, "r", encoding="utf-8") as config_file:
+        config = json.load(config_file)
 
-        CONFIG = config
+    if not isinstance(config, dict):
+        raise ValueError("Geocoder configuration must be a JSON object")
 
-        # Solr URL should be defined. use a default as fallback if not
-        if not CONFIG["solr_url"]:
-            CONFIG["solr_url"] = "http://solr:8983/solr/addresses"
-        _SELECT = urljoin(CONFIG["solr_url"].rstrip("/") + "/", "select")
+    # These values are mandatory for address queries; catch missing or empty
+    # strategy definitions before they can result in an unrestricted Solr query.
+    params = config.get("params")
+    strategies = config.get("strategies")
+    if not isinstance(params, list) or not params or not all(isinstance(p, str) and p for p in params):
+        raise ValueError("Configuration 'params' must be a nonempty list of field names")
+    if not isinstance(strategies, list) or not strategies:
+        raise ValueError("Configuration 'strategies' must be a nonempty list")
 
-        # params and strategies must be set. if not throw an error
-        if not CONFIG["params"] or not CONFIG["strategies"]:
-            print("ERROR conf.json ist nicht vollständig oder korrekt befüllt. 'params' und 'strategies' must be set.", e)
-            return None, None
+    for index, strategy in enumerate(strategies):
+        if not isinstance(strategy, dict):
+            raise ValueError(f"Strategy {index} must be an object")
+        required = strategy.get("params")
+        if not isinstance(required, list) or not required:
+            raise ValueError(f"Strategy {index} must have nonempty 'params'")
+        if not all(isinstance(p, str) and p in params for p in required):
+            raise ValueError(f"Strategy {index} references a field absent from 'params'")
+        if strategy.get("func") not in ("exact", "fuzzy"):
+            raise ValueError(f"Strategy {index} has an unknown 'func'")
+        if not isinstance(strategy.get("name"), str):
+            raise ValueError(f"Strategy {index} needs a string 'name'")
 
-    except json.JSONDecodeError as e:
-        print("ERROR conf.json ist nicht vollständig oder korrekt befüllt:", e)
-    except Exception as e:
-        print("ERROR conf.json ist nicht vollständig oder korrekt befüllt:", e)
+    config["solr_url"] = config.get("solr_url") or "http://solr:8983/solr/addresses"
+    select_url = urljoin(config["solr_url"].rstrip("/") + "/", "select")
+
+    CONFIG = config
+    _SELECT = select_url
+    LOADED_CONFIG = True
+
 
 def _query_exact(rows=5, **kwargs):
     """
@@ -86,7 +105,10 @@ def _query_exact(rows=5, **kwargs):
             continue
         q_parts.append(f'{k}:"{v}"')
 
-    q = " AND ".join(q_parts) if q_parts else "*:*"
+    # Never turn missing query conditions into a match-all address search.
+    if not q_parts:
+        raise ValueError("Exact geocoding query has no usable conditions")
+    q = " AND ".join(q_parts)
 
     params = {
         "q": q,
@@ -95,12 +117,14 @@ def _query_exact(rows=5, **kwargs):
         "fl": "*,score",
     }
 
-    print("DEBUG: solr-Parameter:", params)
+    #print("DEBUG: solr-Parameter:", params)
     return _solr_select(params)
 
-def _query_fuzzy(rows=5, **kwargs):
-    """
-    Dynamic fuzzy Solr query.
+def _query_fuzzy(rows=5, *, preferred_housenumber=None, **kwargs):
+    """Dynamic fuzzy Solr query.
+
+    ``preferred_housenumber`` only affects ranking; it does not add a
+    house-number condition to strategies configured without that field.
     """
     configured_fields = set(CONFIG.get("params", []))
     fuzzy_field_map = CONFIG.get("params_fuzzy") or {}
@@ -142,7 +166,10 @@ def _query_fuzzy(rows=5, **kwargs):
         if clause:
             parts.append(clause)
 
-    q = " AND ".join(parts) if parts else "*:*"
+    # A match-all fallback could return an arbitrary address as a valid match.
+    if not parts:
+        raise ValueError("Fuzzy geocoding query has no usable conditions")
+    q = " AND ".join(parts)
 
     params = {
         "q": q,
@@ -152,133 +179,241 @@ def _query_fuzzy(rows=5, **kwargs):
         "fl": "*,score",
     }
 
-    # Two-tier ranking:
-    # 1. Solr score descending
-    # 2. For equal scores, closest int house number ascending
-    if housenumber_field and housenumber_int_field:
-        queried_hnr = kwargs.get(housenumber_field)
-        queried_hnr_int = _extract_first_int(queried_hnr)
+    # Candidate selection is based on Solr score. Numerical house-number
+    # distance ranking is applied to the candidate set in Python.
+    params["sort"] = "score desc"
 
-        if queried_hnr_int is not None:
-            distance_expr = f"dist(1,{housenumber_int_field},{queried_hnr_int})"
-            params["sort"] = f"score desc, {distance_expr} asc"
-        else:
-            params["sort"] = "score desc"
-
-    print("DEBUG: solr-Parameter:", params)
+    #print("DEBUG: solr-Parameter:", params)
     return _solr_select(params)
 
 def query_address(data: dict, rows: int = 5):
-    global LOADED_CONFIG
-    # makes sure config is only loaded once per instance
+    """Geocode an address using the configured strategies in priority order.
+
+    Each strategy receives only its configured input fields. The first strategy
+    returning documents wins; if none matches, return an empty result.
+    """
+    # Configuration becomes loaded only after a successful read and validation.
     if not LOADED_CONFIG:
         load_geocoder_config()
-        LOADED_CONFIG = True
-    params_cfg = CONFIG["params"]
-    strategies_cfg = CONFIG["strategies"]
 
-    # Clean inputs dynamically
-    cleaned = {p: _clean_str(data.get(p)) for p in params_cfg}
+    cleaned = _prepare_address_input(data, CONFIG["params"])
+    strategy_functions = _get_strategy_functions()
 
-    # special handling: housenumber if we have a housenumber field defined:
-    # housenumbers are kept in two variations:
-    # 1.: original housenumber (CONFIG["housenumber_field"])
-    # 2.: housenumber without suffix (CONFIG["housenumber_field"]_int)
-    # the solr is then called with (hnr:1 OR hnr:2). This should increase the quality when matching housenumbers
-    if cleaned[CONFIG["housenumber_field"]]:
-        new_hnr_key = str(CONFIG["housenumber_field"]) + "_int"
-        match = re.match(r"^\d+", cleaned[CONFIG["housenumber_field"]].strip())
-        if match:
-            cleaned[new_hnr_key] = str(match.group())
-        else:
-            cleaned[new_hnr_key] = None
+    for strategy in CONFIG["strategies"]:
+        result = _run_address_strategy(
+            strategy=strategy,
+            cleaned=cleaned,
+            params_cfg=CONFIG["params"],
+            strategy_functions=strategy_functions,
+            rows=rows,
+        )
+        if result is not None:
+            return result
 
-    func_map = _get_strategy_functions()
+    return {"count": 0, "results": [], "strategy": None}
 
-    for strat in strategies_cfg:
-        name = strat["name"]
-        func = func_map[strat["func"]]
 
-        # Build kwargs dynamically
+def _prepare_address_input(data: dict, params_cfg):
+    """Clean configured input fields and prepare the numeric house-number form."""
+    cleaned = {param: _clean_str(data.get(param)) for param in params_cfg}
+
+    # A full stop at the end of a street abbreviation is punctuation rather
+    # than part of the street name: "Josephsburgstr." == "Josephsburgstr".
+    # Do not strip inner dots or punctuation from other configured fields.
+    street_field = CONFIG.get("street_field", "stn")
+    if street_field in cleaned and isinstance(cleaned[street_field], str):
+        cleaned[street_field] = _normalize_street_input(cleaned[street_field])
+
+    # House numbers may be queried as supplied and as their leading digits.
+    # Keep the original condition: without a nonempty house number, do not
+    # introduce the additional '<house-number-field>_int' key.
+    housenumber_field = CONFIG.get("housenumber_field")
+    if housenumber_field and cleaned.get(housenumber_field):
+        integer_field = f"{housenumber_field}_int"
+        match = re.match(r"^\d+", cleaned[housenumber_field].strip())
+        cleaned[integer_field] = str(match.group()) if match else None
+
+    return cleaned
+
+
+def _has_required_strategy_params(strategy, values):
+    """Check whether every parameter required by a strategy is nonempty."""
+    return all(
+        param in values and values[param] not in (None, "")
+        for param in strategy["params"]
+    )
+
+
+def _build_strategy_kwargs(strategy, cleaned, params_cfg):
+    """Copy inputs, clearing fields not used by this strategy.
+
+    The numeric house-number variant is cleared together with its original
+    field so it cannot influence a strategy that omits house numbers.
+    """
+    kwargs = cleaned.copy()
+    housenumber_field = CONFIG.get("housenumber_field")
+
+    for param in params_cfg:
+        if param not in strategy["params"]:
+            if param == housenumber_field:
+                kwargs[f"{housenumber_field}_int"] = None
+            kwargs[param] = None
+
+    return kwargs
+
+
+def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, rows):
+    """Execute one strategy, returning its first match set or None.
+
+    When the input has a numeric house number but the selected strategy does
+    not query it, retrieve up to 100 candidates (or the requested row count,
+    whichever is larger). Rank by Solr score descending, then absolute
+    numerical house-number distance ascending, before limiting the output.
+    """
+    started_ns = perf_counter_ns()
+    name = strategy["name"]
+    outcome = "unknown"
+    result_count = 0
+
+    try:
+        strategy_func = strategy_functions[strategy["func"]]
         kwargs = cleaned.copy()
 
-        # check if all parameters of strat are set: if not, do not use this strat
-        if not all(p in kwargs for p in strat['params']):
-            continue
+        logger.debug("Running geocoder strategy %s", name)
 
-        # Remove parameters not listed in this strategy
-        for p in params_cfg:
-            if p not in strat["params"]:
-                if p == CONFIG["housenumber_field"]:
-                    kwargs[str(CONFIG["housenumber_field"]) + "_int"] = None
-                kwargs[p] = None
+        if not _has_required_strategy_params(strategy, kwargs):
+            outcome = "skipped_missing_params"
+            return None
 
-        res = func(rows=rows, **kwargs)
-        docs = res.get("response", {}).get("docs", [])
+        kwargs = _build_strategy_kwargs(strategy, cleaned, params_cfg)
 
-        if docs:
-            normalized = [_normalize_doc(d, kwargs) for d in docs]
-            return {"count": len(normalized), "results": normalized, "strategy": name}
+        hnr_field = CONFIG.get("housenumber_field")
+        input_hnr = cleaned.get(hnr_field) if hnr_field else None
+        input_hnr_int = _extract_first_int(input_hnr)
+        sort_by_hnr_distance = (
+            bool(hnr_field)
+            and input_hnr_int is not None
+            and hnr_field not in strategy["params"]
+        )
+        query_rows = max(rows, 100) if sort_by_hnr_distance else rows
 
-    return {"count": 0, "results": [],"strategy": None}
+        if strategy["func"] == "fuzzy":
+            # Retain the existing call interface for compatibility.
+            preferred_hnr = (
+                cleaned.get(f"{hnr_field}_int") if hnr_field else None
+            )
+            response = strategy_func(
+                rows=query_rows, preferred_housenumber=preferred_hnr, **kwargs
+            )
+        else:
+            response = strategy_func(rows=query_rows, **kwargs)
+
+        docs = response.get("response", {}).get("docs", [])
+        result_count = len(docs)
+
+        if not docs:
+            outcome = "no_match"
+            return None
+
+        if sort_by_hnr_distance:
+            result_field = CONFIG.get("result_field")
+
+            def house_number_distance(doc):
+                result_hnr = doc.get(hnr_field)
+                if result_hnr is None and result_field and result_field in doc:
+                    payload = doc[result_field]
+                    values = json.loads(payload) if isinstance(payload, str) else payload
+                    if isinstance(values, dict):
+                        result_hnr = values.get(hnr_field)
+
+                choices = result_hnr if isinstance(result_hnr, list) else [result_hnr]
+                distances = [
+                    abs(n - input_hnr_int)
+                    for value in choices
+                    if (n := _extract_first_int(value)) is not None
+                ]
+                return min(distances, default=float("inf"))
+
+            docs = sorted(
+                docs,
+                key=lambda doc: (
+                    -float(doc.get("score") or 0.0),
+                    house_number_distance(doc),
+                ),
+            )
+
+        # Limit only after the candidate ranking has been applied.
+        docs = docs[:rows]
+
+        # Query syntax escaping must not lower the similarity score of an
+        # otherwise identical street or house number.
+        quality_args = {
+            field: _unescape_solr_value(value) if isinstance(value, str) else value
+            for field, value in kwargs.items()
+        }
+        normalized = [_normalize_doc(doc, quality_args) for doc in docs]
+        outcome = "matched"
+        return {"count": len(normalized), "results": normalized, "strategy": name}
+
+    except Exception:
+        outcome = "error"
+        raise
+
+    finally:
+        elapsed_ns = perf_counter_ns() - started_ns
+        elapsed_ms = elapsed_ns / 1_000_000
+
+        # Existing optional strategy timing log, intentionally kept disabled.
+        # logger.warning(
+        #     "Geocoding strategy completed "
+        #     "strategy=%s duration_ms=%.3f outcome=%s result_count=%d",
+        #     name,
+        #     elapsed_ms,
+        #     outcome,
+        #     result_count,
+        # )
+
 
 def query_reverse(data: dict):
-    """
-    Reverse geocoding via Solr spatial search. Requires a coordinate_field configured in conf.json.
-    The coordinate field needs to be of type location
+    """Return nearest Solr documents for a latitude/longitude pair.
 
-    Expected keys in `data`:
-      - lat (required, float/str)
-      - lon (required, float/str)
-      - max_results (optional, int) default: 5 (clamped 1..100)
-      - max_radius (optional, float, km) default: 1.0 (must be >0)
-
-    Returns:
-      list[dict]: nearest matches inside radius, sorted by distance asc.
-                  Each item contains: id, plz, ort, strasse, hausnummer,
-                  koordinate, distance_km, score
+    ``max_results`` is the documented result limit; ``rows`` is accepted as a
+    backward-compatible alias. Both default and maximum are in result counts;
+    ``max_radius`` is expressed in kilometers.
     """
-    # makes sure config is only loaded once per instance
-    global LOADED_CONFIG
     if not LOADED_CONFIG:
         load_geocoder_config()
-        LOADED_CONFIG = True
-    if not CONFIG["coordinate_field"]:
+
+    coordinate_field = CONFIG.get("coordinate_field")
+    if not coordinate_field:
         raise ValueError("Missing Configuration: 'coordinate_field' needs to be configured in conf.json")
     if "lat" not in data or "lon" not in data:
         raise ValueError("Missing coordinates: require 'lat' and 'lon'")
 
     lat = _coerce_float(data["lat"], "lat")
     lon = _coerce_float(data["lon"], "lon")
-    max_results = max(min(int(data.get("rows")), 10), 1)
-    max_radius = float(data.get("max_radius", 1000.0))
+    max_results = max(min(_coerce_int(data.get("max_results", data.get("rows", 5)), "max_results"), 100), 1)
+    max_radius = _coerce_float(data.get("max_radius", 1.0), "max_radius")
 
     if max_radius <= 0:
         raise ValueError("max_radius must be > 0 (km)")
 
-    # Build Solr params:
-    # - geofilt restricts to the circle of radius d (km)
-    # - geodist() used for sorting and returned as distance
+    # geofilt restricts candidates to max_radius km; geodist sorts them.
     params = {
         "q": "*:*",
         "rows": max_results,
         "wt": "json",
         "sort": "geodist() asc",
-        "sfield": COORDINATE_FIELD,
+        "sfield": coordinate_field,
         "pt": f"{lat},{lon}",
-        "fq": f"{{!geofilt sfield={COORDINATE_FIELD} pt={lat},{lon} d={max_radius}}}",
+        "fq": f"{{!geofilt sfield={coordinate_field} pt={lat},{lon} d={max_radius}}}",
         "fl": "*,distance_km:geodist()",
     }
 
-    res = _solr_select(params)
-    docs = res.get("response", {}).get("docs", [])
+    response = _solr_select(params)
+    docs = response.get("response", {}).get("docs", [])
+    return [_normalize_doc(doc) for doc in docs]
 
-    # Normalize result shape; ensure only first array element is returned
-    if docs:
-        normalized = [_normalize_doc(d) for d in docs]
-        return normalized
-
-    return None
 
 def _build_housenumber_fuzzy_clause(
     kwargs,
@@ -370,39 +505,43 @@ def _dynamic_fuzzy(fieldname, token, use_multiword_variants=False):
 
     return f"({' OR '.join(variants)})"
 
-def _normalize_doc(d, args={}):
-    """Return a consistent shape for API consumers."""
-    r = {}
-    # TwoFold Way:
-    #   - either there is a defined json RESULT_FIELD - configurable in conf.json - which has the results to publish in it
-    #   - or all fields are returned
-    if CONFIG["result_field"] and CONFIG["result_field"] in d:
-        values = json.loads(d[CONFIG["result_field"]])
-        for k,v in values.items():
-            r[k] = v
+def _normalize_doc(d, args=None):
+    """Build the public result without changing the source Solr document.
+
+    Similarity scores use unescaped input; Solr scores are included even when
+    the caller (e.g. reverse geocoding) has no input fields to compare.
+    """
+    args = args or {}
+    result_field = CONFIG.get("result_field")
+    if result_field and result_field in d:
+        values = json.loads(d[result_field])
+        r = dict(values)
     else:
-        r = d
-    # Qualities auf den Eingangsparametern berechnen
-    if args:
-        r['quality'] = {}
-    for arg in args:
-        if args[arg] and args[arg] != '' and arg in d:
-            if isinstance(d[arg], list):
-            # loop through the options and return best match
-                bestQuality = 0
-                for elem in d[arg]:
-                    quality =  math.ceil(Levenshtein.ratio(str(args[arg]).lower(), str(elem).lower())*100)
-                    if quality > bestQuality:
-                        bestQuality = quality
-                r['quality'][arg] = bestQuality
-            else:
-                r['quality'][arg] = math.ceil(Levenshtein.ratio(str(args[arg]).lower(), str(d[arg]).lower())*100)
-    # Scores von Solr hinzufügen
-    if 'score' in d:
-        r['quality']['solr_score'] = d['score']
-    if 'distance_km' in d:
-        r['distance_km'] = d['distance_km']
+        r = d.copy()
+
+    if args or "score" in d:
+        # Avoid modifying an existing nested quality object from the source.
+        r["quality"] = dict(r.get("quality") or {}) if not args else {}
+
+    for field, input_value in args.items():
+        if not _is_empty(input_value) and field in d:
+            stored_value = d[field]
+            choices = stored_value if isinstance(stored_value, list) else [stored_value]
+            best_quality = max(
+                (
+                    math.ceil(Levenshtein.ratio(str(input_value).lower(), str(choice).lower()) * 100)
+                    for choice in choices
+                ),
+                default=0,
+            )
+            r["quality"][field] = best_quality
+
+    if "score" in d:
+        r.setdefault("quality", {})["solr_score"] = d["score"]
+    if "distance_km" in d:
+        r["distance_km"] = d["distance_km"]
     return r
+
 
 def _solr_select(params: dict):
     r = _session.get(_SELECT, params=params, timeout=_TIMEOUT)
@@ -489,3 +628,15 @@ def _extract_first_int(value):
         return None
 
     return int(match.group(0))
+
+def _unescape_solr_value(value):
+    """Undo query-syntax escaping when comparing a value with Solr results.
+
+    This is for similarity scoring only, never for generating Solr queries.
+    """
+    return re.sub(r"\\([+\-!(){}\[\]^\"~*?:\\/|&])", r"\1", value)
+
+
+def _normalize_street_input(value):
+    """Ignore a trailing abbreviation period without changing other punctuation."""
+    return re.sub(r"(?<=\w)\.$", "", value)
