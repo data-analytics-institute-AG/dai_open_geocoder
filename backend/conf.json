@@ -23,6 +23,7 @@
     {"name":"fuzzy_ohne_plz_gemarkung","func":"fuzzy","params":["gemarkung","stn","hnr"]},
     {"name":"fuzzy_ohne_ort","func":"fuzzy","params":["plz","stn","hnr"]},
     {"name":"fuzzy_ohne_hnr","func":"fuzzy","params":["plz","ort","stn"]},
+    {"name":"exact_ort_strasse_experimental","func":"exact_street","params":["ort","stn"]},
     {"name":"fuzzy_ort_strasse","func":"fuzzy","params":["ort","stn"]},
     {"name":"fuzzy_plz_strasse","func":"fuzzy","params":["plz","stn"]}
   ]

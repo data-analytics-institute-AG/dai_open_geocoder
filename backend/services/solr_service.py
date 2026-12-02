@@ -59,7 +59,7 @@ def load_geocoder_config(config_path=None):
             raise ValueError(
                 f"Strategy {index} references a field absent from 'params'"
             )
-        if strategy.get("func") not in ("exact", "fuzzy"):
+        if strategy.get("func") not in ("exact", "exact_street", "fuzzy"):
             raise ValueError(f"Strategy {index} has an unknown 'func'")
         if not isinstance(strategy.get("name"), str):
             raise ValueError(f"Strategy {index} needs a string 'name'")
@@ -72,7 +72,7 @@ def load_geocoder_config(config_path=None):
     LOADED_CONFIG = True
 
 
-def _query_exact(rows=5, **kwargs):
+def _query_exact(rows=5, *, street_period_variants=False, **kwargs):
     """
     Build a scored exact-match Solr query from nonempty fields.
 
@@ -105,11 +105,20 @@ def _query_exact(rows=5, **kwargs):
         if hnr_parts:
             q_parts.append(f"({' OR '.join(hnr_parts)})")
 
-    # Handle all remaining fields normally
+    street_field = CONFIG.get("street_field", "stn")
     for field_name, value in kwargs.items():
         if _is_empty(value) or field_name in (housenumber_field, housenumber_int_field):
             continue
-        q_parts.append(f'{field_name}:"{value}"')
+        clause = f'{field_name}:"{value}"'
+        # Experimental: try the abbreviation period removed during input
+        # normalization, so the exact street can win before fuzzy matching.
+        if (
+            street_period_variants
+            and field_name == street_field
+            and value[-1].isalnum()
+        ):
+            clause = f'({clause} OR {field_name}:"{value}.")'
+        q_parts.append(clause)
 
     # Never turn missing query conditions into a match-all address search.
     if not q_parts:
@@ -124,6 +133,11 @@ def _query_exact(rows=5, **kwargs):
     }
 
     return _solr_select(params)
+
+
+def _query_exact_street(rows=5, **kwargs):
+    """Run the experimental literal street lookup."""
+    return _query_exact(rows=rows, street_period_variants=True, **kwargs)
 
 
 def _query_fuzzy(rows=5, *, preferred_housenumber=None, **kwargs):
@@ -606,6 +620,7 @@ def _coerce_int(value, name):
 def _get_strategy_functions():
     return {
         "exact": _query_exact,
+        "exact_street": _query_exact_street,
         "fuzzy": _query_fuzzy,
     }
 
