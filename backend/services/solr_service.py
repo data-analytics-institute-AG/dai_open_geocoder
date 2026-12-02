@@ -117,7 +117,6 @@ def _query_exact(rows=5, **kwargs):
         "fl": "*,score",
     }
 
-    #print("DEBUG: solr-Parameter:", params)
     return _solr_select(params)
 
 def _query_fuzzy(rows=5, *, preferred_housenumber=None, **kwargs):
@@ -183,7 +182,6 @@ def _query_fuzzy(rows=5, *, preferred_housenumber=None, **kwargs):
     # distance ranking is applied to the candidate set in Python.
     params["sort"] = "score desc"
 
-    #print("DEBUG: solr-Parameter:", params)
     return _solr_select(params)
 
 def query_address(data: dict, rows: int = 5):
@@ -272,14 +270,12 @@ def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, row
     """
     started_ns = perf_counter_ns()
     name = strategy["name"]
-    outcome = "unknown"
+    outcome = "error"
     result_count = 0
 
     try:
         strategy_func = strategy_functions[strategy["func"]]
         kwargs = cleaned.copy()
-
-        logger.debug("Running geocoder strategy %s", name)
 
         if not _has_required_strategy_params(strategy, kwargs):
             outcome = "skipped_missing_params"
@@ -355,23 +351,14 @@ def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, row
         outcome = "matched"
         return {"count": len(normalized), "results": normalized, "strategy": name}
 
-    except Exception:
-        outcome = "error"
-        raise
-
     finally:
-        elapsed_ns = perf_counter_ns() - started_ns
-        elapsed_ms = elapsed_ns / 1_000_000
-
-        # Existing optional strategy timing log, intentionally kept disabled.
-        # logger.warning(
-        #     "Geocoding strategy completed "
-        #     "strategy=%s duration_ms=%.3f outcome=%s result_count=%d",
-        #     name,
-        #     elapsed_ms,
-        #     outcome,
-        #     result_count,
-        # )
+        logger.debug(
+            "Geocoding strategy completed strategy=%s duration_ms=%.3f outcome=%s candidate_count=%d",
+            name,
+            (perf_counter_ns() - started_ns) / 1_000_000,
+            outcome,
+            result_count,
+        )
 
 
 def query_reverse(data: dict):
@@ -544,14 +531,17 @@ def _normalize_doc(d, args=None):
 
 
 def _solr_select(params: dict):
-    r = _session.get(_SELECT, params=params, timeout=_TIMEOUT)
-
-    if not r.ok:
-        print("SOLR ERROR STATUS:", r.status_code)
-        print("SOLR ERROR BODY:", r.text)
-        r.raise_for_status()
-
-    return r.json()
+    try:
+        response = _session.get(_SELECT, params=params, timeout=_TIMEOUT)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        # Requests exception messages can contain submitted addresses or coordinates.
+        status = exc.response.status_code if exc.response is not None else None
+        detail = f"Solr request failed ({type(exc).__name__}, status={status})"
+        if isinstance(exc, requests.exceptions.JSONDecodeError):
+            raise requests.exceptions.JSONDecodeError(detail, "", 0) from None
+        raise type(exc)(detail, response=exc.response, request=exc.request) from None
 
 ###################### HELPER FUNCTIONS ####################################
 

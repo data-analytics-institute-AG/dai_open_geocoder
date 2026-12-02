@@ -1,8 +1,11 @@
+import logging
 import time
-from flask import Blueprint, request, jsonify
-from services.solr_service import query_address, query_reverse
-from flask import request
 
+from flask import Blueprint, jsonify, request
+
+from services.solr_service import query_address, query_reverse
+
+logger = logging.getLogger(__name__)
 geocode_bp = Blueprint("geocode", __name__)
 
 # -------------------------------
@@ -43,8 +46,7 @@ def geocode():
 
         address_result = query_address(normalized_params, rows=rows)
 
-        elapsed = time.perf_counter() - start
-        print("query_address completed in %.3f seconds",elapsed)
+        logger.debug("Forward geocoding completed duration_ms=%.3f", (time.perf_counter() - start) * 1000)
 
         final_response = {
             "input": original_params,

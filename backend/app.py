@@ -1,3 +1,5 @@
+import logging
+import os
 import time
 from flask import Flask, request, g
 
@@ -6,7 +8,26 @@ from routes.health_routes import health_bp
 from flask_swagger_ui import get_swaggerui_blueprint
 
 
+logger = logging.getLogger(__name__)
+
+
+def configure_logging():
+    configured_level = os.getenv("LOG_LEVEL", "INFO").strip().upper()
+    level = logging.getLevelName(configured_level)
+    logging.basicConfig(
+        level=level if isinstance(level, int) else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    if not isinstance(level, int):
+        logger.warning("Invalid LOG_LEVEL, using INFO")
+
+    # Flask emits the access log. urllib3 debug messages include Solr queries.
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
 def create_app():
+    configure_logging()
     app = Flask(__name__)
     app.json.sort_keys = False
 
@@ -14,24 +35,19 @@ def create_app():
     def start_request_timer():
         g.request_start_time = time.perf_counter()
 
-        app.logger.info(
-            "REQUEST START method=%s path=%s remote=%s",
-            request.method,
-            request.path,
-            request.remote_addr,
-        )
-
     @app.after_request
     def log_request_time(response):
-        if hasattr(g, "request_start_time"):
-            duration = time.perf_counter() - g.request_start_time
-
-            app.logger.warning(
-                "REQUEST END method=%s path=%s status=%s duration=%.3fs",
+        start = g.get("request_start_time")
+        if start is not None:
+            duration_ms = (time.perf_counter() - start) * 1000
+            level = logging.ERROR if response.status_code >= 500 else logging.INFO
+            logger.log(
+                level,
+                "Request completed method=%s route=%s status=%d duration_ms=%.3f",
                 request.method,
-                request.path,
+                request.url_rule.rule if request.url_rule else "<unmatched>",
                 response.status_code,
-                duration,
+                duration_ms,
             )
 
         return response
