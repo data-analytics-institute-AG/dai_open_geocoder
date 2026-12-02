@@ -1,12 +1,13 @@
-import os
-import requests
 import json
-import re
-import Levenshtein
-import math
-from urllib.parse import urljoin
 import logging
+import math
+import os
+import re
 from time import perf_counter_ns
+from urllib.parse import urljoin
+
+import Levenshtein
+import requests
 
 logger = logging.getLogger(__name__)
 CONFIG = {}
@@ -14,6 +15,7 @@ LOADED_CONFIG = False
 _SELECT = None
 _TIMEOUT = 6
 _session = requests.Session()
+
 
 def load_geocoder_config(config_path=None):
     """Load the Solr configuration atomically or raise a useful exception.
@@ -26,7 +28,7 @@ def load_geocoder_config(config_path=None):
     if config_path is None:
         config_path = os.environ.get("OGC_CONFIG_FILE", "conf.json")
 
-    with open(config_path, "r", encoding="utf-8") as config_file:
+    with open(config_path, encoding="utf-8") as config_file:
         config = json.load(config_file)
 
     if not isinstance(config, dict):
@@ -36,8 +38,14 @@ def load_geocoder_config(config_path=None):
     # strategy definitions before they can result in an unrestricted Solr query.
     params = config.get("params")
     strategies = config.get("strategies")
-    if not isinstance(params, list) or not params or not all(isinstance(p, str) and p for p in params):
-        raise ValueError("Configuration 'params' must be a nonempty list of field names")
+    if (
+        not isinstance(params, list)
+        or not params
+        or not all(isinstance(p, str) and p for p in params)
+    ):
+        raise ValueError(
+            "Configuration 'params' must be a nonempty list of field names"
+        )
     if not isinstance(strategies, list) or not strategies:
         raise ValueError("Configuration 'strategies' must be a nonempty list")
 
@@ -48,7 +56,9 @@ def load_geocoder_config(config_path=None):
         if not isinstance(required, list) or not required:
             raise ValueError(f"Strategy {index} must have nonempty 'params'")
         if not all(isinstance(p, str) and p in params for p in required):
-            raise ValueError(f"Strategy {index} references a field absent from 'params'")
+            raise ValueError(
+                f"Strategy {index} references a field absent from 'params'"
+            )
         if strategy.get("func") not in ("exact", "fuzzy"):
             raise ValueError(f"Strategy {index} has an unknown 'func'")
         if not isinstance(strategy.get("name"), str):
@@ -64,10 +74,10 @@ def load_geocoder_config(config_path=None):
 
 def _query_exact(rows=5, **kwargs):
     """
-    Solr exact query with scoring (edismax). Only non-None kwargs are used.
+    Build a scored exact-match Solr query from nonempty fields.
 
     Special handling:
-    If CONF["housenumber_field"] is set, and kwargs contains:
+    If CONFIG["housenumber_field"] is set, and kwargs contains:
       - that field name (e.g. "hnr")
       - "<field>_int" (e.g. "hnr_int")
     then they are combined as:
@@ -79,9 +89,7 @@ def _query_exact(rows=5, **kwargs):
     q_parts = []
 
     housenumber_field = CONFIG.get("housenumber_field")
-    housenumber_int_field = (
-        f"{housenumber_field}_int" if housenumber_field else None
-    )
+    housenumber_int_field = f"{housenumber_field}_int" if housenumber_field else None
 
     # Handle housenumber special case once
     if housenumber_field:
@@ -98,12 +106,10 @@ def _query_exact(rows=5, **kwargs):
             q_parts.append(f"({' OR '.join(hnr_parts)})")
 
     # Handle all remaining fields normally
-    for k, v in kwargs.items():
-        if v is None or v == "":
+    for field_name, value in kwargs.items():
+        if _is_empty(value) or field_name in (housenumber_field, housenumber_int_field):
             continue
-        if k == housenumber_field or k == housenumber_int_field:
-            continue
-        q_parts.append(f'{k}:"{v}"')
+        q_parts.append(f'{field_name}:"{value}"')
 
     # Never turn missing query conditions into a match-all address search.
     if not q_parts:
@@ -119,19 +125,18 @@ def _query_exact(rows=5, **kwargs):
 
     return _solr_select(params)
 
+
 def _query_fuzzy(rows=5, *, preferred_housenumber=None, **kwargs):
     """Dynamic fuzzy Solr query.
 
-    ``preferred_housenumber`` only affects ranking; it does not add a
-    house-number condition to strategies configured without that field.
+    Strategy callers can still pass ``preferred_housenumber``.
+    House-number distance ranking happens in ``_run_address_strategy``.
     """
     configured_fields = set(CONFIG.get("params", []))
     fuzzy_field_map = CONFIG.get("params_fuzzy") or {}
 
     housenumber_field = CONFIG.get("housenumber_field")
-    housenumber_int_field = (
-        f"{housenumber_field}_int" if housenumber_field else None
-    )
+    housenumber_int_field = f"{housenumber_field}_int" if housenumber_field else None
 
     parts = []
 
@@ -183,6 +188,7 @@ def _query_fuzzy(rows=5, *, preferred_housenumber=None, **kwargs):
     params["sort"] = "score desc"
 
     return _solr_select(params)
+
 
 def query_address(data: dict, rows: int = 5):
     """Geocode an address using the configured strategies in priority order.
@@ -261,12 +267,11 @@ def _build_strategy_kwargs(strategy, cleaned, params_cfg):
 
 
 def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, rows):
-    """Execute one strategy, returning its first match set or None.
+    """Execute one strategy and return its matches, if any.
 
-    When the input has a numeric house number but the selected strategy does
-    not query it, retrieve up to 100 candidates (or the requested row count,
-    whichever is larger). Rank by Solr score descending, then absolute
-    numerical house-number distance ascending, before limiting the output.
+    If the strategy omits the supplied numeric house number, request at least
+    100 candidates. Rank by Solr score descending, then house-number distance
+    ascending, before applying the requested result limit.
     """
     started_ns = perf_counter_ns()
     name = strategy["name"]
@@ -275,9 +280,7 @@ def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, row
 
     try:
         strategy_func = strategy_functions[strategy["func"]]
-        kwargs = cleaned.copy()
-
-        if not _has_required_strategy_params(strategy, kwargs):
+        if not _has_required_strategy_params(strategy, cleaned):
             outcome = "skipped_missing_params"
             return None
 
@@ -295,9 +298,7 @@ def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, row
 
         if strategy["func"] == "fuzzy":
             # Retain the existing call interface for compatibility.
-            preferred_hnr = (
-                cleaned.get(f"{hnr_field}_int") if hnr_field else None
-            )
+            preferred_hnr = cleaned.get(f"{hnr_field}_int") if hnr_field else None
             response = strategy_func(
                 rows=query_rows, preferred_housenumber=preferred_hnr, **kwargs
             )
@@ -318,7 +319,9 @@ def _run_address_strategy(strategy, cleaned, params_cfg, strategy_functions, row
                 result_hnr = doc.get(hnr_field)
                 if result_hnr is None and result_field and result_field in doc:
                     payload = doc[result_field]
-                    values = json.loads(payload) if isinstance(payload, str) else payload
+                    values = (
+                        json.loads(payload) if isinstance(payload, str) else payload
+                    )
                     if isinstance(values, dict):
                         result_hnr = values.get(hnr_field)
 
@@ -373,13 +376,21 @@ def query_reverse(data: dict):
 
     coordinate_field = CONFIG.get("coordinate_field")
     if not coordinate_field:
-        raise ValueError("Missing Configuration: 'coordinate_field' needs to be configured in conf.json")
+        raise ValueError(
+            "Missing Configuration: 'coordinate_field' needs to be configured in conf.json"
+        )
     if "lat" not in data or "lon" not in data:
         raise ValueError("Missing coordinates: require 'lat' and 'lon'")
 
     lat = _coerce_float(data["lat"], "lat")
     lon = _coerce_float(data["lon"], "lon")
-    max_results = max(min(_coerce_int(data.get("max_results", data.get("rows", 5)), "max_results"), 100), 1)
+    max_results = max(
+        min(
+            _coerce_int(data.get("max_results", data.get("rows", 5)), "max_results"),
+            100,
+        ),
+        1,
+    )
     max_radius = _coerce_float(data.get("max_radius", 1.0), "max_radius")
 
     if max_radius <= 0:
@@ -465,14 +476,15 @@ def _dynamic_fuzzy(fieldname, token, use_multiword_variants=False):
     if not token:
         return ""
 
-    words = _split_fuzzy_words(token)
+    # Split the literal value, then escape each generated Lucene term.
+    raw_token = _unescape_solr_value(token)
+    words = _split_fuzzy_words(raw_token)
 
     if not words:
         return ""
 
     word_parts = [
-        f"{fieldname}:{word}{_fuzzy_length(word)}"
-        for word in words
+        f"{fieldname}:{_escape_solr_value(word)}{_fuzzy_length(word)}" for word in words
     ]
 
     word_query = " AND ".join(word_parts)
@@ -480,17 +492,20 @@ def _dynamic_fuzzy(fieldname, token, use_multiword_variants=False):
     if not use_multiword_variants:
         return word_query
 
-    allwords = _compact_fuzzy_token(token)
+    allwords = _compact_fuzzy_token(raw_token)
 
     variants = [
-        f'{fieldname}:"{token}"^10',
+        f'{fieldname}:"{_escape_solr_value(raw_token)}"^10',
         f"({word_query})",
     ]
 
     if allwords and allwords not in words:
-        variants.append(f"{fieldname}:{allwords}{_fuzzy_length(allwords)}")
+        variants.append(
+            f"{fieldname}:{_escape_solr_value(allwords)}{_fuzzy_length(allwords)}"
+        )
 
     return f"({' OR '.join(variants)})"
+
 
 def _normalize_doc(d, args=None):
     """Build the public result without changing the source Solr document.
@@ -516,7 +531,10 @@ def _normalize_doc(d, args=None):
             choices = stored_value if isinstance(stored_value, list) else [stored_value]
             best_quality = max(
                 (
-                    math.ceil(Levenshtein.ratio(str(input_value).lower(), str(choice).lower()) * 100)
+                    math.ceil(
+                        Levenshtein.ratio(str(input_value).lower(), str(choice).lower())
+                        * 100
+                    )
                     for choice in choices
                 ),
                 default=0,
@@ -543,19 +561,12 @@ def _solr_select(params: dict):
             raise requests.exceptions.JSONDecodeError(detail, "", 0) from None
         raise type(exc)(detail, response=exc.response, request=exc.request) from None
 
-###################### HELPER FUNCTIONS ####################################
 
 def _split_fuzzy_words(token):
-    token = str(token).replace("\\", "")
-    return [
-        word
-        for word in re.split(r"[\s\-\+\.]+", token)
-        if word
-    ]
+    return [word for word in re.split(r"[\s\-\+\.]+", token) if word]
 
 
 def _compact_fuzzy_token(token):
-    token = str(token).replace("\\", "")
     return re.sub(r"[\s\-\+\.]+", "", token)
 
 
@@ -573,20 +584,24 @@ def _fuzzy_length(word):
 
     return "~2"
 
+
 def _is_empty(value):
     return value is None or value == ""
 
-def _coerce_float(x, name):
-    try:
-        return float(x)
-    except Exception:
-        raise ValueError(f"Invalid {name}: {x!r}")
 
-def _coerce_int(x, name):
+def _coerce_float(value, name):
     try:
-        return int(x)
+        return float(value)
     except Exception:
-        raise ValueError(f"Invalid {name}: {x!r}")
+        raise ValueError(f"Invalid {name}: {value!r}")
+
+
+def _coerce_int(value, name):
+    try:
+        return int(value)
+    except Exception:
+        raise ValueError(f"Invalid {name}: {value!r}")
+
 
 def _get_strategy_functions():
     return {
@@ -594,17 +609,17 @@ def _get_strategy_functions():
         "fuzzy": _query_fuzzy,
     }
 
-# escapes special characters for solr and cleans up unnecessary whitespace
-def _clean_str(v):
-    if not v:
-        return v
-    SOLR_SPECIAL_CHARS = re.compile(r'(\+|\-|&&|\||!|\(|\)|\{|\}|\[|\]|\^|"|~|\*|\?|:|\\|\/)')
-    v = SOLR_SPECIAL_CHARS.sub(r'\\\1', v)
-    return (v or "").strip()
 
-def _as_string(v):
-    if v is None: return ""
-    return v[0] if isinstance(v, list) else v
+def _escape_solr_value(value):
+    """Escape Lucene query syntax in a literal value."""
+    return re.sub(r'[+\-!(){}\[\]^"~*?:\\/|&]', r"\\\g<0>", value)
+
+
+def _clean_str(value):
+    if not value:
+        return value
+    return _escape_solr_value(value.strip())
+
 
 def _extract_first_int(value):
     """
@@ -619,11 +634,9 @@ def _extract_first_int(value):
 
     return int(match.group(0))
 
-def _unescape_solr_value(value):
-    """Undo query-syntax escaping when comparing a value with Solr results.
 
-    This is for similarity scoring only, never for generating Solr queries.
-    """
+def _unescape_solr_value(value):
+    """Recover the literal value for tokenization or similarity scoring."""
     return re.sub(r"\\([+\-!(){}\[\]^\"~*?:\\/|&])", r"\1", value)
 
 

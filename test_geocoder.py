@@ -1,3 +1,4 @@
+"""Validate CSV address fixtures against geocoder results."""
 
 import argparse
 import csv
@@ -19,104 +20,90 @@ def geocode(session, row):
         if row.get(key) and row[key].strip()
     }
 
-    response = session.get(
-        BASE_URL,
-        params=params,
-        timeout=TIMEOUT
-    )
+    response = session.get(BASE_URL, params=params, timeout=TIMEOUT)
     response.raise_for_status()
 
     return response.json()
 
 
 def run_tests(input_file, output_file):
+    """Validate input rows and write a CSV report of the results."""
     results = []
     passed = 0
     failed = 0
     errors = 0
 
-    with requests.Session() as session:
-        with open(
-            input_file,
-            "r",
-            encoding="utf-8-sig",
-            newline=""
-        ) as f:
+    with (
+        requests.Session() as session,
+        open(input_file, encoding="utf-8-sig", newline="") as input_csv,
+    ):
+        reader = csv.DictReader(input_csv, delimiter=";")
 
-            reader = csv.DictReader(f, delimiter=";")
+        for row in reader:
+            test_id = row["lfd_nr"].strip()
+            expected = row["daid"].strip()
 
-            for row in reader:
-                test_id = row["lfd_nr"].strip()
-                expected = row["daid"].strip()
+            actual = ""
+            status = ""
+            error = ""
+            strategy = ""
+            quality = ""
+            candidate_count = 0
 
-                actual = ""
-                status = ""
-                error = ""
-                strategy = ""
-                quality = ""
-                candidate_count = 0
+            try:
+                data = geocode(session, row)
 
-                try:
-                    data = geocode(session, row)
+                candidates = data.get("results", [])
+                candidate_count = len(candidates)
+                strategy = data.get("strategy", "")
 
-                    candidates = data.get("results", [])
-                    candidate_count = len(candidates)
-                    strategy = data.get("strategy", "")
+                if candidates:
+                    # Use the highest-ranked (first) result
+                    best_match = candidates[0]
 
-                    if candidates:
-                        # Use the highest-ranked (first) result
-                        best_match = candidates[0]
+                    actual = best_match.get("daid", "")
+                    quality = best_match.get("quality", {}).get("solr_score", "")
 
-                        actual = best_match.get("daid", "")
-                        quality = best_match.get(
-                            "quality", {}
-                        ).get("solr_score", "")
+                if actual == expected:
+                    status = "PASS"
+                    passed += 1
+                else:
+                    status = "FAIL"
+                    failed += 1
 
-                    if actual == expected:
-                        status = "PASS"
-                        passed += 1
-                    else:
-                        status = "FAIL"
-                        failed += 1
+            except Exception as exc:
+                status = "ERROR"
+                error = str(exc)
+                errors += 1
 
-                except Exception as exc:
-                    status = "ERROR"
-                    error = str(exc)
-                    errors += 1
+            print(
+                f"[{status:5}] "
+                f"#{test_id:>3} | "
+                f"{row.get('plz', ''):5} | "
+                f"{row.get('ort', ''):22} | "
+                f"{row.get('stn', ''):30} | "
+                f"{row.get('hnr', ''):8} | "
+                f"Expected: {expected} | "
+                f"Actual: {actual or '-'}"
+            )
 
-                print(
-                    f"[{status:5}] "
-                    f"#{test_id:>3} | "
-                    f"{row.get('plz', ''):5} | "
-                    f"{row.get('ort', ''):22} | "
-                    f"{row.get('stn', ''):30} | "
-                    f"{row.get('hnr', ''):8} | "
-                    f"Expected: {expected} | "
-                    f"Actual: {actual or '-'}"
-                )
-
-                results.append({
+            results.append(
+                {
                     **row,
                     "actual_daid": actual,
                     "status": status,
                     "candidate_count": candidate_count,
                     "strategy": strategy,
                     "solr_score": quality,
-                    "error": error
-                })
+                    "error": error,
+                }
+            )
 
     # Write detailed CSV report
     if results:
-        with open(
-            output_file,
-            "w",
-            encoding="utf-8-sig",
-            newline=""
-        ) as f:
+        with open(output_file, "w", encoding="utf-8-sig", newline="") as output_csv:
             writer = csv.DictWriter(
-                f,
-                fieldnames=list(results[0].keys()),
-                delimiter=";"
+                output_csv, fieldnames=list(results[0].keys()), delimiter=";"
             )
             writer.writeheader()
             writer.writerows(results)
@@ -131,8 +118,7 @@ def run_tests(input_file, output_file):
     print(f"Failed:       {failed}")
     print(f"Errors:       {errors}")
     print(
-        f"Success rate: {passed / total * 100:.1f}%"
-        if total else "No tests executed"
+        f"Success rate: {passed / total * 100:.1f}%" if total else "No tests executed"
     )
     print(f"Results file: {output_file}")
     print("=" * 60)
@@ -145,15 +131,10 @@ if __name__ == "__main__":
         description="Validate geocoder results against expected DAIDs"
     )
 
-    parser.add_argument(
-        "input",
-        help="Path to input CSV file"
-    )
+    parser.add_argument("input", help="Path to input CSV file")
 
     parser.add_argument(
-        "-o", "--output",
-        default="geocoder_results.csv",
-        help="Path to output CSV file"
+        "-o", "--output", default="geocoder_results.csv", help="Path to output CSV file"
     )
 
     args = parser.parse_args()
